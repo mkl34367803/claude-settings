@@ -41,6 +41,7 @@
   - 插入前先用 doc_get_block 读取表格的 column_size/row_size/cells 数组，明确 cell 与行列的映射（cells 顺序为行优先）；插入后必须重新 doc_get_block 获取变化后的 cells 数组，核对每个新 cell 属于哪一行、原各行是否移位，再逐格填充；
   - 单元格填充：cell（block_type 32）→ 取其 children 的文本块 → doc_update_block 写**纯文本**（不要写 markdown 粗体 `**` 标记或表格管道符，会保留为字面量转义）；
   - 全部填充完成后，用 keyword/range 读取验证整张表格的内容与行序正确，才算完成。
+- 在表格 cell 内插入图片：docx block API（`POST /docx/v1/documents/{doc}/blocks/{cell}/children`，block_type 27 image）实测报 1770001 invalid param，与父块类型无关（cell 插文本块成功、往文档根块插 image 也失败），index / width / height / revision 位置等变体均无效。可行方案：feishu-mcp-pro `doc_insert`，`after_block_id` 指向 cell 内已有子块（如空文本块），markdown 写 `<image url="file:///C:/xxx.png"/>`（docs_ai 管线自动上传本地文件）；成功后 cell 内新增 block_type 27 图片块，`width` 属性会被忽略（按原图尺寸入库、列宽内自动缩放），插入后必须 doc_get_block 核对 cell children 与图片块类型。
 
 # 飞书 MCP（feishu-mcp-pro）授权报错处理（2026-12-03 实测）
 
@@ -105,8 +106,10 @@
 - **Bash 工具里用 heredoc 写含反斜杠转义的脚本会被吞转义**：`cat > x.py << 'EOF'` 中即使引号包裹 EOF，内容里的 `\\n`、`\\"`、`'\\\\'` 等转义序列也会被调用链破坏（实测出现 `'\\\\'` 变 `'\'` 导致 Python 语法错误）。正确做法：含转义序列的脚本一律用 Write 工具写成文件再执行，不要用 heredoc 内联。
 - **feishu-mcp-pro bitable_ops 的 search_records 过滤"人员（User）字段"**：字符串 filters 写 `姓名=袁巧` 会报 InvalidFilter（code 1254018）。正确做法：先从任意 mention/cite 里拿到该用户的 open_id（形如 `ou_xxx`），用 filter_json：`{"conjunction":"and","conditions":[{"field_name":"姓名","operator":"is","value":["ou_xxx"]}]}`。
 - **腾讯文档（docs.qq.com sheet）与飞书项目（project.f.mioffice.cn）无法程序化读取**：两者均为 JS 渲染 SPA 且需 SSO 登录，WebFetch 只能拿到空壳；飞书文档里嵌入的飞书项目视图（block_type 54）API 也只能读到组件引用读不出内容。需要数据时直接请用户**导出 xlsx / 复制为文本粘贴**，然后用 openpyxl 解析（本机 openpyxl 需先 `pip install openpyxl`，2026-12-07 时未预装）。
-- **PowerShell 5.1 的 ConvertFrom-Json 解析不了大的 `~/.claude.json`**（240KB+ 即报 Invalid object passed in）。查看/校验该文件内容改用 node：`node -e "const c=require(process.env.USERPROFILE+'/.claude.json'); ..."`。修改 MCP 配置优先用 `claude mcp add-json` 命令，不要手编大 JSON。
+- **PowerShell 5.1 的 ConvertFrom-Json 解析不了大的 `~/.claude.json`**（240KB+ 即报 Invalid object passed in）。查看/校验该文件内容改用 node：`node -e "const c=require(process.env.USERPROFILE+'/.claude.json'); ..."`。修改 MCP 配置优先用 `claude mcp add-json` 命令，不要手编大 JSON。此外 `Get-Content` 读含中文的 UTF-8 JSON 会因默认编码乱码（中文吃掉引号），同样导致 ConvertFrom-Json 报错——脚本里解析 JSON 状态文件一律用 node（`require`/`JSON.parse`），不走 PowerShell 管道。
 - **含字面 `\u0001` 等转义文本的凭据（如公司 CAS JWT）写入 JSON 配置时的转义坑**：这类 token 原文里反斜杠是字面字符，手写进 JSON 或经 bash heredoc 传递都会转义出错。正确流程：① 用 Write 工具把 token 原文写成临时文件（Write 不解释转义）；② 用 node 脚本读文件原文、组好配置对象后 `JSON.stringify` 输出（自动完成 `\` → `\\` 转义）；③ `claude mcp add-json <name> "$(cat 生成的.json)"` 写入配置；④ 用完后删除含 token 的临时文件。
+- **浏览器自动化等待登录回跳时，禁止对整条 URL 做目标域名的正则匹配**：SSO 登录页 URL 的 service/followup 参数里编码了目标域名（如 `service=https%3A%2F%2Ffalcon.mioffice.cn%2F...`），对整条 URL 匹配 `/falcon\.mioffice\.cn/` 会把登录页误判为"已回跳成功"。判断必须基于解析后的 hostname：playwright 用 `page.waitForURL(u => u.hostname === 'falcon.mioffice.cn')`。
+- **需要用户登录态截内网监控/SSO 页面时，直接走"新起独立浏览器窗口让用户登录一次"的路径**：playwright-core `launchPersistentContext` + 独立 profile 目录 + headed 模式，用户在弹出窗口完成登录后脚本自动继续（登录态保留在独立 profile 供后续复用）；不要读取/复制用户浏览器配置文件里的 cookie 数据库——会被权限分类器拦截（凭据库属敏感数据），也不应绕道提取。
 
 # 研发效能 cicd-mcp 使用边界（2026-12-09 实测沉淀）
 
