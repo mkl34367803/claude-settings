@@ -41,7 +41,9 @@
   - 插入前先用 doc_get_block 读取表格的 column_size/row_size/cells 数组，明确 cell 与行列的映射（cells 顺序为行优先）；插入后必须重新 doc_get_block 获取变化后的 cells 数组，核对每个新 cell 属于哪一行、原各行是否移位，再逐格填充；
   - 单元格填充：cell（block_type 32）→ 取其 children 的文本块 → doc_update_block 写**纯文本**（不要写 markdown 粗体 `**` 标记或表格管道符，会保留为字面量转义）；
   - 全部填充完成后，用 keyword/range 读取验证整张表格的内容与行序正确，才算完成。
-- 在表格 cell 内插入图片：docx block API（`POST /docx/v1/documents/{doc}/blocks/{cell}/children`，block_type 27 image）实测报 1770001 invalid param，与父块类型无关（cell 插文本块成功、往文档根块插 image 也失败），index / width / height / revision 位置等变体均无效。可行方案：feishu-mcp-pro `doc_insert`，`after_block_id` 指向 cell 内已有子块（如空文本块），markdown 写 `<image url="file:///C:/xxx.png"/>`（docs_ai 管线自动上传本地文件）；成功后 cell 内新增 block_type 27 图片块，`width` 属性会被忽略（按原图尺寸入库、列宽内自动缩放），插入后必须 doc_get_block 核对 cell children 与图片块类型。
+- 在表格 cell 内插入图片：docx block API（`POST /docx/v1/documents/{doc}/blocks/{cell}/children`，block_type 27 image）实测报 1770001 invalid param，与父块类型无关（cell 插文本块成功、往文档根块插 image 也失败），index / width / height / revision 位置等变体均无效；descendant API 带 image token 同样 1770001。可行方案：feishu-mcp-pro `doc_insert`，`after_block_id` 指向 cell 内已有子块（如空文本块），markdown 写 `<image url="file:///C:/xxx.png"/>`（docs_ai 管线自动上传本地文件）；成功后 cell 内新增 block_type 27 图片块，`width` 属性会被忽略（按原图尺寸入库、列宽内自动缩放），插入后必须 doc_get_block 核对 cell children 与图片块类型。
+- **docs_ai 图片上传限流（400）的自愈方案**：doc_insert 插入 `<image>` 的机制是"先建占位图块（block_type 27 且 token 为空）→ 内部 uploadAll → PATCH replace_image 回填 token"；限流期上传持续 400（会留下空 token 坏块），但**直接媒体 API upload_all（parent_node=文档 token）始终可用**。自愈路径：curl upload_all 拿 file_token → PATCH `/docx/v1/documents/{doc}/blocks/{占位块id}` body `{"replace_image":{"token":"<file_token>"}}` 回填，无需删除重插。已固化到周报机器人脚本（weekly_fill.js patchPlaceholderToken）。
+- **doc_delete_blocks_by_ids 删除 cell 内子块不会误删表格行**（一次性测试文档实证 row_size 不变；源码按 parent 分组走 children batchDelete）。用于幂等清理旧图片块是安全的；但"先删旧图再插新图"的替换流程在插入失败时会丢内容，建议配自愈回填或先插后删。
 
 # 飞书 MCP（feishu-mcp-pro）授权报错处理（2026-12-03 实测）
 
@@ -110,6 +112,7 @@
 - **含字面 `\u0001` 等转义文本的凭据（如公司 CAS JWT）写入 JSON 配置时的转义坑**：这类 token 原文里反斜杠是字面字符，手写进 JSON 或经 bash heredoc 传递都会转义出错。正确流程：① 用 Write 工具把 token 原文写成临时文件（Write 不解释转义）；② 用 node 脚本读文件原文、组好配置对象后 `JSON.stringify` 输出（自动完成 `\` → `\\` 转义）；③ `claude mcp add-json <name> "$(cat 生成的.json)"` 写入配置；④ 用完后删除含 token 的临时文件。
 - **浏览器自动化等待登录回跳时，禁止对整条 URL 做目标域名的正则匹配**：SSO 登录页 URL 的 service/followup 参数里编码了目标域名（如 `service=https%3A%2F%2Ffalcon.mioffice.cn%2F...`），对整条 URL 匹配 `/falcon\.mioffice\.cn/` 会把登录页误判为"已回跳成功"。判断必须基于解析后的 hostname：playwright 用 `page.waitForURL(u => u.hostname === 'falcon.mioffice.cn')`。
 - **需要用户登录态截内网监控/SSO 页面时，直接走"新起独立浏览器窗口让用户登录一次"的路径**：playwright-core `launchPersistentContext` + 独立 profile 目录 + headed 模式，用户在弹出窗口完成登录后脚本自动继续（登录态保留在独立 profile 供后续复用）；不要读取/复制用户浏览器配置文件里的 cookie 数据库——会被权限分类器拦截（凭据库属敏感数据），也不应绕道提取。
+- **手动 `new ObjectMapper()` 默认对未知字段抛异常，与 Spring 容器托管的不同**（2026-12-11 实测沉淀，飞书 agent 项目 LLM 响应解析被误标"网络异常"）：DTO 注释声称"多余字段由 Jackson 忽略"时，必须显式 `.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)` 或在 DTO 上加 `@JsonIgnoreProperties(ignoreUnknown = true)`；Spring Boot 自动配置的 ObjectMapper 才默认关闭该开关。排查对接类"网络异常"时先看完整堆栈确认异常类型，不要只看日志归类字段。
 
 # 研发效能 cicd-mcp 使用边界（2026-12-09 实测沉淀）
 
