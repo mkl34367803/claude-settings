@@ -25,7 +25,7 @@
   5. 出参字段说明（表格：字段/类型/说明，含失败码清单）；
   6. 出参字段示例（可直接复制的响应 JSON）。
 - 接口出入参发生任何变化时，以上各项必须同步更新（字段表与示例不允许漂移），并核对重复调用语义是否仍然成立。
-- 不想当然假设外部系统/工具的行为与格式（典型案例：认为 GitLab Personal Access Token 一定带 glpat- 前缀，而本机内网实例生成的 token 不带，导致把有效 token 误判为无效）：使用凭据、ID、格式、协议等约定内容前，先用实际样例直接验证（如以原样调用目标接口确认），验证失败时先怀疑自己的假设（如尝试加/去前缀等变体），再怀疑外部内容。
+- 不想当然假设外部系统/工具的行为与格式（典型案例：认为 GitLab Personal Access Token 一定带 glpat- 前缀，而本机内网实例生成的 token 不带，导致把有效 token 误判为无效）：使用凭据、ID、格式、协议等约定内容前，先用实际样例直接验证（如以原样调用目标接口确认），验证失败时先怀疑自己的假设（如尝试加/去前缀等变体），再怀疑外部内容。（2026-12-14 补充案例：解析飞书 post 富文本时凭印象把元素判别字段写成 type 并自造同格式测试夹具，两头错误互相"验证通过"、57 测试全绿仍是错的，真实事件里字段是 tag——**解析外部载荷前先抓一条真实报文做夹具，自造夹具验证自造解析器是自我印证不是验证**。同日 JIRA 集成又踩同族坑三连：`X_CUSTOM_HEADERS: "Cookie=<名>=<值>"` 是 env 格式（Cookie= 是 header 名标记），而 HTTP 请求头是 `Cookie: <名>=<值>`（值里不带 Cookie=）——env 格式、curl 头、脚本自验三处混用同一个前缀导致反复 302/401，最终以"env 哈希诊断 + 真实凭据对照"定位。）
 
 # 飞书云文档偏好
 
@@ -118,3 +118,25 @@
 
 - **Matrix 的 `matrix_fast_deploy` 仅允许发布测试（staging）环境的部署空间**：preview/production 环境调用会被服务端直接拒绝（报错"环境 'preview' 的部署空间不允许通过 MCP 工具发布，仅允许操作测试环境"），不会产生任何变更。生产/预发的发布必须由用户走 DevX 研发平台前端页面。替用户执行发布前，先用 `get_deploy_space_by_app_id` 确认目标空间 env 字段，env 非 staging 时不要发起发布调用，直接告知用户走 DevX 前端。
 - **部署动作即使已获用户对话确认，仍会被 Claude Code 权限分类器拦截复核**（集群名含 prod 等敏感字样时）：拦截后应把完整部署计划（空间、环境、集群、Tag、比例）列表呈现并请用户显式确认后再重试，不要绕过。
+
+# AI 编辑文件连续失败时的操作纪律（2026-12-14 踩坑沉淀）
+
+- **连续 2 次 Edit 失败或工具调用报"无法解析 JSON"（输出被污染）时，立即停止在同一状态上叠加补丁**：本次在重构 AgentService 时连续把占位词/乱码写进 old_string 与 Write 内容，导致构造器签名被误删、测试文件混入垃圾行、一次 106KB 的损坏 payload 被工具拒收。根因：长文本复现时输出通道劣化，old_string 越长越容易混入杂质，且失败后继续叠加补丁会把文件越改越乱。
+- 规避检查项：
+  1. Edit 失败 2 次后，禁止第 3 次同方式重试：先 Read 文件最新实际内容，再改用「最短唯一锚点（1-2 行）」小步编辑；
+  2. 生成"新内容"（新文件/新代码）比复现"已有文本"稳定得多：需要大改时优先用 Write 整文件重写，而不是复现大段 old_string；
+  3. 每次 Edit/Write 后看 IDE 诊断或编译结果，发现坏行立即用最小编辑删除，不带着损坏继续下一步；
+  4. 最终以构建结果为准（如 mvn test 全绿），不凭"看起来改完了"下结论。
+
+# Windows 后台启动 Java 应用（2026-12-14 实测沉淀）
+
+- **嵌套 PowerShell 启动会拆坏含点的原生命令参数**：用 `Start-Process powershell -File xx.ps1`（隐藏窗口+重定向）间接启动，脚本内 `& java -Dfile.encoding=UTF-8 -jar xx.jar` 的 `-Dfile.encoding=UTF-8` 被在第一个点处拆成 `-Dfile` + `.encoding=UTF-8`，java 报"找不到或无法加载主类 .encoding=UTF-8"（同样命令在用户手工终端里跑是正常的）。拆分机制未逐一验证，但现象已两次复现于嵌套场景。
+- 规避：后台拉起 Java 进程时**跳过包装脚本，直接 `Start-Process -FilePath <java.exe 绝对路径> -ArgumentList '-Dfile.encoding=UTF-8','-jar','<jar 绝对路径>' -WorkingDirectory <项目目录> -RedirectStandardOutput/-RedirectStandardError <日志> -WindowStyle Hidden`**（Start-Process 的 ArgumentList 原样拼接、不经 PowerShell 二次解析，可直接启动 java）。注意：这会绕过脚本里的 .env 加载逻辑，若依赖 .env 需先手动把变量注入子进程环境或改用其他方式。
+# Windows 后台启动 Java 应用（2026-12-14 实测沉淀）
+
+- **嵌套 PowerShell 启动会拆坏含点的原生命令参数**：用 `Start-Process powershell -File xx.ps1`（隐藏窗口+重定向）间接启动，脚本内 `& java -Dfile.encoding=UTF-8 -jar xx.jar` 的 `-Dfile.encoding=UTF-8` 被在第一个点处拆成 `-Dfile` + `.encoding=UTF-8`，java 报"找不到或无法加载主类 .encoding=UTF-8"（同样命令在用户手工终端里跑是正常的）。拆分机制未逐一验证，但现象已两次复现于嵌套场景。
+- 规避：后台拉起 Java 进程时**跳过包装脚本，直接 `Start-Process -FilePath <java.exe 绝对路径> -ArgumentList '-Dfile.encoding=UTF-8','-jar','<jar 绝对路径>' -WorkingDirectory <项目目录> -RedirectStandardOutput/-RedirectStandardError <日志> -WindowStyle Hidden`**（Start-Process 的 ArgumentList 原样拼接、不经 PowerShell 二次解析，可直接启动 java）。注意：这会绕过脚本里的 .env 加载逻辑，若依赖 .env 需先手动把变量注入子进程环境或改用其他方式。
+- 验证启动成功：轮询 `Get-CimInstance Win32_Process -Filter "Name='java.exe'"` 的 CommandLine 匹配 + 看应用日志的启动完成/长连接建立标志。
+- **PowerShell 工具调用之间 shell 状态不保留（2026-12-14 实测踩坑）**：把 `$env:XX=...` 设环境变量和 `Start-Process` 拉起进程分在两次工具调用执行，第二次调用里环境变量已丢失，进程带着空凭据启动（表现为运行时才报"未配置令牌"）。需要注入环境变量的启动，**设变量与 Start-Process 必须在同一次调用内**完成。
+- **代码变更后重启必须先重编译（2026-12-14 实测踩坑，一天两次）**：改完代码只 commit/重启进程、不 `mvn clean package`，跑的还是旧 jar——表现为"修复已推送但问题依旧"。规避：把「mvn clean package → 停旧进程 → 启动新 jar」固化为一个原子动作序列，禁止在中间插入其他步骤；重启后可用解包（`unzip -p xx.jar BOOT-INF/classes/...`）抽查关键配置/类确认新代码已进包。
+- **Maven 增量编译卡旧状态 + IDE 污染 target（2026-12-14 实测踩坑）**：测试类改了但 `mvn test` 报 "Nothing to compile - all classes are up to date"，跑的是旧 .class（测试数悄悄变少、新测试没执行）；且 GoLand（ECJ）会往 target/test-classes 写含 "Unresolved compilation problem" 存根的坏类，Maven 又误判 up-to-date 直接复用。症状：测试计数突然变少/新测试没跑/报错信息含 "Unresolved compilation"。**规避：看到这类症状立即 `mvn clean test` 强制全量重编**；置信度要求高的验证一律用 clean（会与运行中 jar 的文件锁冲突时先停服务）。
