@@ -37,6 +37,7 @@
   - 列表用 `-` 或数字编号前缀，行内代码用反引号。
 - 写入后必须验证块结构真正转换成功：用 doc_list_blocks 检查新增 block 类型（标题应为 block_type 4/5、表格应为 31），若退化为连续的 block_type 2 纯文本段落，删除该批 block 并用正确 markdown 重写后再交付。
 - **标题的"数字."前缀会触发 docs_ai「自动编号标题」**（2026-12-15 实测两连坑）：`## 2. 本次范围` 这类数字开头的标题，创建时会命中编号标题逻辑——字面编号从文本剥掉、开启多级自动编号（目录/正文显示 1. / 2. / 2.1…）、且标题升一级（## → heading1、### → heading2）；编号状态在 API 里读不到（block JSON 与原始 docx API 均无字段）。**此时用 doc_update_block 把字面编号补回文本是错的**——会变成「1. 2. 本次范围」双重编号。正确做法：markdown 里转义数字后的点——章标题写 `# 2\. 本次范围`、节标题写 `## 3\.1 架构图`，编号按字面文本保留且不触发自动编号；无编号路径的标准层级映射：# → heading1、## → heading2、### → heading3。判定信号：编号路径会剥掉文本里的编号，**文本中编号完整保留 = 未触发**。存量修复：新标题 doc_insert 到旧标题的 after_block_id 之后，再 doc_delete_blocks_by_ids 批量删旧块（实测 11 个标题一次重建成功）。
+- **中文数字"一、"+顿号的标题同样触发自动编号**（2026-12-16 实测）：`## 一、背景与需求` 这类中文数字+顿号前缀，字面编号同样被剥（"一、三、四…"被剥，"二、"幸存——剥除不完整恰证明是编号逻辑干的）、`##` 同样升为 heading1。阿拉伯数字的 `\.` 转义法对中文数字+顿号无效（顿号无对应转义实测路径）。规避：**章节标题一律不带任何编号前缀**（连"一、"也不用），顺序靠标题自然排列表达；标题文本中编号完整保留 = 未触发，写入后必须 doc_list_blocks 复验 block_type（## 应为 4、### 应为 5）。
 - 操作云文档中的表格（doc_table_insert_row / 插行列 / 单元格更新）时，必须遵守以下流程，避免插错位置或覆盖原行内容（曾因 row_index 语义误解把空行插到表头后并覆盖原行，导致表格出现空白行且数据丢失）：
   - `doc_table_insert_row` 的 `row_index` 是插入行的**最终位置索引**（0-based，表头占 row 0；row_index=1 即"表头后第一行之前"，不是"在第一数据行之后"）；
   - 插入前先用 doc_get_block 读取表格的 column_size/row_size/cells 数组，明确 cell 与行列的映射（cells 顺序为行优先）；插入后必须重新 doc_get_block 获取变化后的 cells 数组，核对每个新 cell 属于哪一行、原各行是否移位，再逐格填充；
@@ -133,11 +134,15 @@
 
 - **嵌套 PowerShell 启动会拆坏含点的原生命令参数**：用 `Start-Process powershell -File xx.ps1`（隐藏窗口+重定向）间接启动，脚本内 `& java -Dfile.encoding=UTF-8 -jar xx.jar` 的 `-Dfile.encoding=UTF-8` 被在第一个点处拆成 `-Dfile` + `.encoding=UTF-8`，java 报"找不到或无法加载主类 .encoding=UTF-8"（同样命令在用户手工终端里跑是正常的）。拆分机制未逐一验证，但现象已两次复现于嵌套场景。
 - 规避：后台拉起 Java 进程时**跳过包装脚本，直接 `Start-Process -FilePath <java.exe 绝对路径> -ArgumentList '-Dfile.encoding=UTF-8','-jar','<jar 绝对路径>' -WorkingDirectory <项目目录> -RedirectStandardOutput/-RedirectStandardError <日志> -WindowStyle Hidden`**（Start-Process 的 ArgumentList 原样拼接、不经 PowerShell 二次解析，可直接启动 java）。注意：这会绕过脚本里的 .env 加载逻辑，若依赖 .env 需先手动把变量注入子进程环境或改用其他方式。
-# Windows 后台启动 Java 应用（2026-12-14 实测沉淀）
-
-- **嵌套 PowerShell 启动会拆坏含点的原生命令参数**：用 `Start-Process powershell -File xx.ps1`（隐藏窗口+重定向）间接启动，脚本内 `& java -Dfile.encoding=UTF-8 -jar xx.jar` 的 `-Dfile.encoding=UTF-8` 被在第一个点处拆成 `-Dfile` + `.encoding=UTF-8`，java 报"找不到或无法加载主类 .encoding=UTF-8"（同样命令在用户手工终端里跑是正常的）。拆分机制未逐一验证，但现象已两次复现于嵌套场景。
-- 规避：后台拉起 Java 进程时**跳过包装脚本，直接 `Start-Process -FilePath <java.exe 绝对路径> -ArgumentList '-Dfile.encoding=UTF-8','-jar','<jar 绝对路径>' -WorkingDirectory <项目目录> -RedirectStandardOutput/-RedirectStandardError <日志> -WindowStyle Hidden`**（Start-Process 的 ArgumentList 原样拼接、不经 PowerShell 二次解析，可直接启动 java）。注意：这会绕过脚本里的 .env 加载逻辑，若依赖 .env 需先手动把变量注入子进程环境或改用其他方式。
 - 验证启动成功：轮询 `Get-CimInstance Win32_Process -Filter "Name='java.exe'"` 的 CommandLine 匹配 + 看应用日志的启动完成/长连接建立标志。
 - **PowerShell 工具调用之间 shell 状态不保留（2026-12-14 实测踩坑）**：把 `$env:XX=...` 设环境变量和 `Start-Process` 拉起进程分在两次工具调用执行，第二次调用里环境变量已丢失，进程带着空凭据启动（表现为运行时才报"未配置令牌"）。需要注入环境变量的启动，**设变量与 Start-Process 必须在同一次调用内**完成。
 - **代码变更后重启必须先重编译（2026-12-14 实测踩坑，一天两次）**：改完代码只 commit/重启进程、不 `mvn clean package`，跑的还是旧 jar——表现为"修复已推送但问题依旧"。规避：把「mvn clean package → 停旧进程 → 启动新 jar」固化为一个原子动作序列，禁止在中间插入其他步骤；重启后可用解包（`unzip -p xx.jar BOOT-INF/classes/...`）抽查关键配置/类确认新代码已进包。
 - **Maven 增量编译卡旧状态 + IDE 污染 target（2026-12-14 实测踩坑）**：测试类改了但 `mvn test` 报 "Nothing to compile - all classes are up to date"，跑的是旧 .class（测试数悄悄变少、新测试没执行）；且 GoLand（ECJ）会往 target/test-classes 写含 "Unresolved compilation problem" 存根的坏类，Maven 又误判 up-to-date 直接复用。症状：测试计数突然变少/新测试没跑/报错信息含 "Unresolved compilation"。**规避：看到这类症状立即 `mvn clean test` 强制全量重编**；置信度要求高的验证一律用 clean（会与运行中 jar 的文件锁冲突时先停服务）。
+
+# Jira MCP 认证与 Cookie 定时刷新（2026-12-16 实测沉淀）
+
+- **两个 Jira 生产实例相互独立**：jira.n.xiaomi.com（Jira.N）与 jira-phone.mioffice.cn（Jira-phone）用户库独立，**PAT 不通用**，需各自在对应实例的 Personal Access Tokens 页面创建。
+- **认证是双层结构**：CAS Cookie 过网关 + PAT（Bearer）过 Jira 应用层，缺一不可（实测：纯 Cookie 401，纯 PAT 被 302 到 CAS 登录页）。**网关 CAS Cookie 名会变更**（jira-phone 已从 `_aegis_cas_p` 变为 `_aegis_cas`，jira.n 现为 `_aegis_cas_p`）——配置前必须从浏览器 DevTools 或 playwright 实测确认当前 Cookie 名，不要沿用历史名字；Cookie 有效期 48h。
+- **MCP 配置（用户级两个 server）**：`mcp-atlassian`（JIRA_URL=jira-phone.mioffice.cn）与 `mcp-atlassian-jiran`（JIRA_URL=jira.n.xiaomi.com），env 里 `JIRA_CUSTOM_HEADERS` 为 env 格式 `"Cookie=<名>=<值>"`。参考文档：https://mi.feishu.cn/wiki/P2YVw0QNBiyRJzkDydDctHlCnQc
+- **Cookie 定时自动刷新**：Windows 计划任务 `JiraCookieRefresh`（每日 09:00，Register-ScheduledTask 注册）无头运行 `~/.claude/tools/jira-cookie/refresh.js`——复用该目录 profile 里 CAS SSO 会话自动续两域 Cookie，REST 校验 200 后经 claude mcp CLI 更新两个 server 配置；日志 `refresh.log`。CAS SSO 会话本身失效时无头刷新会 FAIL，需人工 `node jira-login.js`（有头）登录一次。
+- **工具踩坑**：① `claude mcp add-json` 对已存在的同名 server **不会覆盖**（报 already exists 跳过），更新配置必须 remove 后再 add；② PowerShell 5.1 给 `schtasks /tr` 传内嵌引号会被吃掉（任务参数损坏），改用 `New-ScheduledTaskAction` + `Register-ScheduledTask`；③ node 里给 CLI 传含引号/特殊字符（`%`、`&` 等）的 JSON 必须用 `spawnSync` argv 数组，不能 `execSync` 拼 shell 字符串。
