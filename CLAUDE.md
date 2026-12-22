@@ -89,6 +89,18 @@
 - 每个文件解决后必须验证标记清零再 `git add`：`grep -c '<<<<<<<\|^=======\|>>>>>>>' <文件>` 结果为 0，且 `git diff --check` 无告警；
 - AGENTS.md 与 CLAUDE.md 双写的仓库：合并后必须核对两文件 diff 为空（曾发现源分支上两者已漂移，自动合并把漂移带进结果），不一致时以较新演进的 CLAUDE.md 为准同步 AGENTS.md。
 
+# Git 大量数据推送（2026-12-21 实测沉淀）
+
+- **git.n.xiaomi.com（内网 GitLab）单次 push pack 上限 4 GiB**：报 `remote: fatal: pack exceeds maximum allowed size (4.00 GiB)`。把超过一个 4GiB 的提交拆成多个增量提交逐个 push（每个 push 只携带该提交对象包）；rar/视频等不可压缩大文件单文件 3.5GB 可以过，但不要再与其它大文件同批。
+- **push 被拒报 `GitLab: LFS objects are missing` 时，先查内容里是否混入了 LFS 指针存根文件**（~130 字节文本：`version https://git-lfs.github.com/spec/v1` + `oid sha256:...`）：从 GitLab 下载的仓库归档（zip/tar）解包后，LFS 管理的文件是这种存根而非真文件；存根随 push 上传时 pre-receive hook 校验对象不存在即拒收，且会连带拒绝整个提交。排查法：只扫描目录下 <2KB 的小文件找 `git-lfs` 关键字（全文 grep 13GB 会超时）；处理：存根指向的是外部 LFS 对象（真实文件拿不到），确认本地无对应真文件后加入 .gitignore + `git rm --cached`，真文件（如另一份完整导出的 PDF）正常提交即可。
+- **大文件大目录上传到 git 仓库前先算体量再动手**：先按目录/扩展名统计大小分布（安装包 .exe/.zip/.hprof、构建产物 .jar 不进库，浏览器 Profile、堆转储等运行时状态也排除），向用户汇报"总量 X GB、排除后 Y GB"并让用户定范围，不要默认全量 `git add`。
+
+# PowerShell 5.1 写文件编码（2026-12-21 实测踩坑）
+
+- **PowerShell 5.1 的 `Add-Content`/`Set-Content`/`Out-File` 默认编码不是 UTF-8**（Add-Content/Set-Content 是 ANSI，> 重定向是带 BOM 的 UTF-16）：向 git 仓库里的 .gitignore 等需要 UTF-8 的文件追加含中文的内容时，中文会被写成乱码字节，git 路径匹配失效（`git check-ignore` 对比 `git status` 真实路径必现差异）。规避：**写 UTF-8 文件一律用 .NET API 并显式编码**——`[System.IO.File]::WriteAllText($p, $content, (New-Object System.Text.UTF8Encoding($false)))`（无 BOM）或 UTF8Encoding($true)（BOM）；写完必须用 `git check-ignore` 或实际读取验证，不能只看写入成功。
+- **Write/Edit 工具读到非 UTF-8 文件会拒绝编辑**（混合编码文件必须整体用 .NET API 重写重建），所以从一开始就要用正确编码写。
+- **PowerShell 5.1 把无 BOM 的 .ps1 按 ANSI 读取**：含中文的脚本文件用 Write 工具写成无 BOM UTF-8 后运行会报 "string is missing the terminator"（中文 UTF-8 尾字节被 GBK 解读吞掉引号）。含中文的 .ps1 必须先转成带 BOM 的 UTF-8 再运行（字节级读取 → UTF8 解码 → WriteAllText 加 BOM），或脚本纯 ASCII 化。
+
 # 需求边界值语义判断（2026-12-09 踩坑沉淀）
 
 - 需求文档（Jira/PRD/接口文档）明确描述了某边界值行为时（典型句式："当 X 为空时，则 Y……"），**必须先判断这是"定义的合法行为"还是"要防的故障状态"**，不确定时问需求方确认，禁止单方面加"防护/兜底"逻辑改写需求语义（曾把 Jira 明确定义的"白名单配空 = 允许所有域名"当作漏洞回归去拦截回退，被用户纠正）。
